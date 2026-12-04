@@ -1,8 +1,9 @@
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
-from rag import ask_constitution
+from rag import ask_constitution, retrieve_context
 from courtroom.workflow import courtroom_graph
+from courtroom.utils import CourtroomRateLimitError
 
 app = FastAPI(title="Indian Constitution RAG Chatbot")
 
@@ -29,11 +30,11 @@ def ask_question(request: Question):
 
 @app.post("/courtroom/run")
 def run_courtroom(request: CourtroomRequest):
-    legal_context = ask_constitution(request.case_description)
+    legal_context = retrieve_context(request.case_description)
     initial_state = {
         "case_description": request.case_description,
         "evidence": request.evidence,
-        "legal_context": [legal_context],
+        "legal_context": legal_context,
         "defense_arguments": [],
         "prosecution_arguments": [],
         "debate_history": [],
@@ -43,7 +44,11 @@ def run_courtroom(request: CourtroomRequest):
         "judge_opinion": "",
     }
 
-    result = courtroom_graph.invoke(initial_state)
+    try:
+        result = courtroom_graph.invoke(initial_state)
+    except CourtroomRateLimitError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+
     return {
         "case_description": request.case_description,
         "evidence": request.evidence,

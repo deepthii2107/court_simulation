@@ -70,6 +70,36 @@ def search_constitution(query: str) -> str:
     # Step 5: Return the evidence
     return "\n\n".join(evidence)
 
+def retrieve_context(question):
+
+    matches = vector_db.similarity_search_with_score(
+        question,
+        k=3
+    )
+
+    threshold = 1.3
+
+    results = [
+        (doc, distance)
+        for doc, distance in matches
+        if distance < threshold
+    ]
+
+    if not results:
+        return []
+
+    context = []
+
+    for doc, distance in results:
+        context.append({
+            "content": doc.page_content,
+            "page": doc.metadata.get("page"),
+            "distance": float(distance)
+        })
+
+    return context
+
+
 def ask_constitution(question):
     # Step 1: Retrieve the 3 closest chunks with their distances
     print("QUESTION:", question)

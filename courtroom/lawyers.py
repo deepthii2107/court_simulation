@@ -1,9 +1,11 @@
 import os
+import textwrap
 
 from groq import Groq
 from dotenv import load_dotenv
 
 from .state import CourtState
+from .utils import create_chat_completion, format_legal_context
 
 
 load_dotenv()
@@ -13,79 +15,82 @@ client = Groq(
 )
 
 MODEL = "openai/gpt-oss-120b"
+LAWYER_MAX_TOKENS = 450
+
+
+def _clean_complete_argument(text: str, finish_reason: str | None) -> str:
+    """Trim whitespace and drop an incomplete trailing fragment if truncated."""
+    cleaned = text.strip()
+    if not cleaned:
+        return ""
+    if finish_reason == "length" and cleaned[-1] not in ".!?":
+        last_end = max(cleaned.rfind("."), cleaned.rfind("!"), cleaned.rfind("?"))
+        if last_end != -1:
+            cleaned = cleaned[: last_end + 1].strip()
+    return cleaned
 
 
 def generate_argument(role, objective, state):
 
-    # Prepare the case information
-    case = state["case_description"]
+    case = state["case_description"].strip()
+    evidence = "\n".join(
+        f"- {item.strip()}" for item in state.get("evidence", []) if item and item.strip()
+    ) or "None provided."
 
-    evidence = "\n".join(state["evidence"])
+    legal_context = format_legal_context(
+        state.get("legal_context", []),
+        case_description=case,
+        max_chars=1400,
+    )
 
-    legal_context = "\n".join(state["legal_context"])
-
-    # Prepare the previous debate
     history = "\n".join(
-        f"{item['speaker']}: {item['argument']}"
+        f"{item['speaker'].title()}: {item['argument'].strip()}"
         for item in state["debate_history"]
+        if isinstance(item.get("argument"), str) and item["argument"].strip()
+    ) or "None yet."
+
+    system_prompt = textwrap.dedent(f"""
+        You are an Indian constitutional lawyer representing the {role}.
+        Objective: {textwrap.dedent(objective).strip()}
+
+        Strict Rules:
+        - Length: 25 to 45 words, maximum 2-3 complete sentences.
+        - Make ONE distinct legal point per turn; do not repeat earlier points.
+        - Ground your point directly in the case evidence and accurate constitutional Articles (e.g., distinguish Article 22(1) grounds of arrest from Article 22(2) 24-hour magistrate production).
+        - Never invent facts, evidence, or provisions; distinguish allegations from facts.
+        - Always end with a complete sentence. Return only your argument text.
+    """).strip()
+
+    user_prompt = (
+        f"CASE:\n{case}\n\n"
+        f"EVIDENCE:\n{evidence}\n\n"
+        f"LEGAL CONTEXT:\n{legal_context}\n\n"
+        f"PRIOR ARGUMENTS:\n{history}\n\n"
+        "Write your next 25-45 word argument (2-3 complete sentences)."
     )
 
-    # System prompt defines the lawyer's role
-    system_prompt = f"""
-    You are an experienced Indian constitutional lawyer
-    representing the {role}.
+    for token_budget in (LAWYER_MAX_TOKENS, 650):
+        response = create_chat_completion(
+            client,
+            model=MODEL,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            temperature=0.3,
+            max_completion_tokens=token_budget,
+            reasoning_effort="low",
+            include_reasoning=False,
+        )
+        choice = response.choices[0]
+        argument = _clean_complete_argument(
+            choice.message.content or "",
+            getattr(choice, "finish_reason", None),
+        )
+        if argument:
+            return argument
 
-    Your objective:
-    {objective}
-
-    RULES:
-    1. Generate exactly ONE argument per turn.
-    2. Carefully examine the original case and evidence.
-    3. Consider all previous arguments.
-    4. Do not repeat arguments already presented.
-    5. Do not invent facts, evidence, Articles or legal provisions.
-    6. Use the provided legal context where relevant.
-    7. Distinguish user-provided allegations from established facts.
-    8. If the available information does not support another
-       meaningful argument, acknowledge that rather than
-       manufacturing one.
-    9. Present a clear, logical and legally grounded argument.
-    10. Do not deliver a final judgment.
-
-    Return only your argument.
-    """
-
-    # Send the request to Groq
-    response = client.chat.completions.create(
-        model=MODEL,
-        messages=[
-            {
-                "role": "system",
-                "content": system_prompt
-            },
-            {
-                "role": "user",
-                "content": f"""
-                ORIGINAL CASE:
-                {case}
-
-                EVIDENCE:
-                {evidence}
-
-                LEGAL CONTEXT FROM RAG:
-                {legal_context}
-
-                PREVIOUS DEBATE:
-                {history}
-
-                Generate your next argument.
-                """
-            }
-        ],
-        temperature=0.4
-    )
-
-    return response.choices[0].message.content.strip()
+    return ""
 
 
 def defense_lawyer(state: CourtState):
@@ -93,15 +98,15 @@ def defense_lawyer(state: CourtState):
     argument = generate_argument(
         role="defense lawyer",
         objective="""
-        Defend the accused.
-
-        Examine the evidence for weaknesses,
-        challenge unsupported allegations,
-        identify favorable facts and legal protections,
-        and respond to the prosecution's arguments.
+        Defend the accused by exposing gaps in the evidence, challenging unsupported allegations, invoking relevant constitutional protections, and rebutting prosecution points.
         """,
         state=state
     )
+
+    if not argument:
+        return {
+            "next_speaker": "prosecution"
+        }
 
     return {
         "defense_arguments": state["defense_arguments"] + [argument],
@@ -126,15 +131,15 @@ def prosecution_lawyer(state: CourtState):
     argument = generate_argument(
         role="prosecution lawyer",
         objective="""
-        Argue against the accused.
-
-        Examine the evidence supporting the allegations,
-        challenge weaknesses in the defense arguments,
-        highlight relevant facts and legal provisions,
-        and present arguments supporting the prosecution.
+        Argue against the accused using the evidence, challenge defense weaknesses, and apply relevant constitutional limits or legal standards.
         """,
         state=state
     )
+
+    if not argument:
+        return {
+            "next_speaker": "judge"
+        }
 
     return {
         "prosecution_arguments": state["prosecution_arguments"] + [argument],
