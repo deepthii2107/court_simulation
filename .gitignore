@@ -1,5 +1,20 @@
+# Python / Virtualenv
 .venv/
 __pycache__/
-.env
-constitution_db/
+*.py[cod]
+.pytest_cache/
 .ipynb_checkpoints/
+
+# Environment & local databases
+.env
+.env.*
+constitution_db/
+
+# Frontend / Node / Vite
+node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Editor & logs
+.vscode/
+*.log
